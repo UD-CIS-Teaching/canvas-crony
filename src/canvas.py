@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from canvas_data import clean_user, RawCourseData, CourseData, Submission, Assignment
 from canvas_request import CanvasRequest
 from settings import Settings
+
+logger = logging.getLogger("crony")
 
 
 class CanvasApi(CanvasRequest):
@@ -36,6 +39,24 @@ class CanvasApi(CanvasRequest):
         users = [u for u in [clean_user(u) for u in users] if u]
         user_by_email = {u["email"]: u for u in users}
         cloned["users"] = user_by_id = {u["id"]: u for u in users}
+
+        def resolve_users(lookup, keys, source):
+            resolved = []
+            missing = 0
+            for key in keys:
+                if key in lookup:
+                    resolved.append(lookup[key])
+                else:
+                    missing += 1
+            if missing:
+                logger.warning(
+                    "Course %s: skipping %d missing users in %s",
+                    course_id,
+                    missing,
+                    source,
+                )
+            return resolved
+
         # Students
         cloned["students"] = {
             u["id"]: u
@@ -49,7 +70,11 @@ class CanvasApi(CanvasRequest):
         if "cohorts" in raw_course_data:
             # Note: Assuming cohorts are unique across groupsets
             cloned["cohorts"] = cohorts = {
-                cohort_name: [user_by_email[email.lower()] for email in emails]
+                cohort_name: resolve_users(
+                    user_by_email,
+                    (email.lower() for email in emails),
+                    f"cohort {cohort_name}",
+                )
                 for cohort_name, emails in cloned["cohorts"].items()
             }
         else:
@@ -59,9 +84,11 @@ class CanvasApi(CanvasRequest):
         }
         # Instructors
         if "instructors" in raw_course_data:
-            cloned["instructors"] = instructors = [
-                user_by_email[email.lower()] for email in cloned["instructors"]
-            ]
+            cloned["instructors"] = resolve_users(
+                user_by_email,
+                (email.lower() for email in cloned["instructors"]),
+                "instructors",
+            )
         else:
             cloned["instructors"] = instructors = []
         # Student Group Memberships
@@ -71,12 +98,11 @@ class CanvasApi(CanvasRequest):
             group_membership = self.get(
                 f'groups/{group["id"]}/users', course=None, all=True
             )
-            cloned["group_memberships"][group["name"]] = [
-                user_by_id[u["id"]] for u in group_membership
-            ]
-            cloned["group_memberships"][group["id"]] = {
-                u["id"] for u in group_membership
-            }
+            members = resolve_users(
+                user_by_id, (u["id"] for u in group_membership), f"group {group['id']}"
+            )
+            cloned["group_memberships"][group["name"]] = members
+            cloned["group_memberships"][group["id"]] = {u["id"] for u in members}
         # Assignment Groups
         assignment_groups = self.get("assignment_groups", all=True, course=course_id)
         cloned["assignment_groups"] = {g["id"]: g for g in assignment_groups}
